@@ -765,6 +765,7 @@ pub async fn prune_expired(db: &sqlx::SqlitePool) {
         tracing::warn!("pruning expired 2fa challenges: {e}");
     }
     crate::remote_mcp::prune_expired(db).await;
+    crate::mcp_tasks::prune_expired(db).await;
 }
 
 // ------------------------------------------------------------------- audit

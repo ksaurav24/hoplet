@@ -43,7 +43,19 @@ pub enum Step {
     /// HTTP responds with 403 `insufficient_scope`; API tokens return a tool error.
     Forbidden { id: Value, tool: &'static Tool },
     /// A validated tool invocation ready to run asynchronously.
+    Read {
+        id: Value,
+        era: Era,
+        resource: crate::resources::MatchedResource,
+    },
+    Task {
+        id: Value,
+        era: Era,
+        request: crate::tasks::Request,
+        progress_token: Option<Value>,
+    },
     Call {
+        task: Option<Value>,
         id: Value,
         era: Era,
         tool: &'static Tool,
@@ -84,7 +96,7 @@ pub fn instructions(profile: Profile) -> String {
     }
 }
 
-fn finish_modern(mut result: Value, cacheable: bool) -> Value {
+pub(crate) fn finish_modern(mut result: Value, cacheable: bool) -> Value {
     if let Some(obj) = result.as_object_mut() {
         obj.insert("resultType".into(), Value::String("complete".into()));
         let meta = obj.entry("_meta").or_insert_with(|| json!({}));
@@ -99,6 +111,18 @@ fn finish_modern(mut result: Value, cacheable: bool) -> Value {
     result
 }
 
+fn modern_capabilities() -> Value {
+    let mut caps = capabilities(false);
+    caps["extensions"] = json!({"io.modelcontextprotocol/tasks":{}});
+    caps
+}
+fn capabilities(tasks: bool) -> Value {
+    let mut caps = json!({"tools":{},"resources":{},"prompts":{}});
+    if tasks {
+        caps["tasks"] = json!({"list":{},"cancel":{},"requests":{"tools":{"call":{}}}});
+    }
+    caps
+}
 pub fn dispatch(line: &str, profile: Profile) -> Step {
     let Ok(message) = serde_json::from_str::<Value>(line) else {
         return Step::Reply(error(
@@ -155,7 +179,115 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
         },
     };
 
+    let progress_token = params
+        .and_then(|p| p.pointer("/_meta/progressToken"))
+        .filter(|v| v.is_string() || v.is_number())
+        .cloned();
+    let modern_tasks=era==Era::Modern && params.and_then(|p|p.pointer("/_meta/io.modelcontextprotocol~1clientCapabilities/extensions/io.modelcontextprotocol~1tasks")).is_some_and(Value::is_object);
     match (era, method) {
+        (Era::Modern, "tasks/list" | "tasks/result") => {
+            Step::Reply(error(id, METHOD_NOT_FOUND, "Unknown task method"))
+        }
+        (Era::Modern, "tasks/get" | "tasks/update" | "tasks/cancel") if !modern_tasks => {
+            Step::Reply(error(
+                id,
+                -32021,
+                "Declare the tasks extension in clientCapabilities",
+            ))
+        }
+        (_, "resources/list") => Step::Reply(cache_response(
+            id,
+            era,
+            json!({"resources":crate::resources::visible_resources(profile).map(|r|r.describe(profile)).collect::<Vec<_>>()}),
+        )),
+        (_, "resources/templates/list") => Step::Reply(cache_response(
+            id,
+            era,
+            json!({"resourceTemplates":crate::resources::visible_resource_templates(profile).map(|r|r.describe(profile)).collect::<Vec<_>>()}),
+        )),
+        (_, "resources/read") => {
+            let uri = params.and_then(|p| p["uri"].as_str()).unwrap_or_default();
+            if uri.len() > 2048 {
+                return Step::Reply(error(id, INVALID_PARAMS, "Resource URI too long"));
+            }
+            match crate::resources::parse_uri(uri) {
+                Ok(resource) if !matches!(profile,Profile::Remote{role} if role<resource.min_role()) => {
+                    Step::Read { id, era, resource }
+                }
+                Err(crate::resources::ParseUriError::Invalid(_)) => {
+                    Step::Reply(error(id, INVALID_PARAMS, "Invalid resource URI"))
+                }
+                _ => Step::Reply(missing_resource(id, era)),
+            }
+        }
+        (_, "prompts/list") => Step::Reply(cache_response(
+            id,
+            era,
+            json!({"prompts":crate::prompts::visible_prompts(profile).map(|p|p.describe()).collect::<Vec<_>>()}),
+        )),
+        (_, "prompts/get") => {
+            let name = params.and_then(|p| p["name"].as_str()).unwrap_or_default();
+            let Some(prompt) = crate::prompts::visible_prompts(profile).find(|p| p.name == name)
+            else {
+                return Step::Reply(error(id, INVALID_PARAMS, "Unknown prompt"));
+            };
+            let empty = Map::new();
+            let args = match params.and_then(|p| p.get("arguments")) {
+                None => &empty,
+                Some(Value::Object(obj)) => obj,
+                _ => return Step::Reply(error(id, INVALID_PARAMS, "Invalid prompt arguments")),
+            };
+            if let Err(reason) = prompt.check(args) {
+                return Step::Reply(error(id, INVALID_PARAMS, &reason));
+            }
+            Step::Reply(response(
+                id,
+                era,
+                crate::prompts::render_prompt(prompt, profile, args),
+            ))
+        }
+
+        (Era::Modern, "tasks/update")
+        | (_, "tasks/get" | "tasks/list" | "tasks/result" | "tasks/cancel") => {
+            let key = params
+                .and_then(|p| p["taskId"].as_str())
+                .unwrap_or_default();
+            if method != "tasks/list"
+                && (key.is_empty()
+                    || key.len() > 128
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+            {
+                return Step::Reply(error(id, INVALID_PARAMS, "Invalid taskId"));
+            }
+            let cursor = params.and_then(|p| p.get("cursor"));
+            if cursor.is_some_and(|v| {
+                v.as_str().is_none_or(|s| {
+                    s.is_empty()
+                        || s.len() > 128
+                        || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            }) {
+                return Step::Reply(error(id, INVALID_PARAMS, "Invalid task cursor"));
+            }
+            let node = params.and_then(|p| p["node"].as_str()).map(str::to_owned);
+            if node.is_some() && profile != Profile::Local {
+                return Step::Reply(error(id, INVALID_PARAMS, "node is local only"));
+            }
+            Step::Task {
+                id,
+                era,
+                progress_token,
+                request: crate::tasks::Request {
+                    method: method.into(),
+                    task_id: key.into(),
+                    cursor: cursor.and_then(Value::as_str).map(str::to_owned),
+                    node,
+                },
+            }
+        }
+
         (Era::Legacy, "initialize") => {
             let wanted = params
                 .and_then(|p| p.get("protocolVersion"))
@@ -167,7 +299,7 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
                 id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": { "tools": {} },
+                    "capabilities": capabilities(version=="2025-11-25"),
                     "serverInfo": server_info(),
                     "instructions": instructions(profile),
                 }),
@@ -178,7 +310,7 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
             let result = finish_modern(
                 json!({
                     "supportedVersions": supported_versions(),
-                    "capabilities": { "tools": {} },
+                    "capabilities": modern_capabilities(),
                     "instructions": instructions(profile),
                 }),
                 true,
@@ -187,7 +319,13 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
         }
         (_, "tools/list") => {
             let tools: Vec<Value> = visible_tools(profile)
-                .map(|t| t.describe(profile))
+                .map(|t| {
+                    let mut desc = t.describe(profile);
+                    if crate::tasks::supported(t.name) {
+                        desc["execution"] = json!({"taskSupport":"optional"});
+                    }
+                    desc
+                })
                 .collect();
             let result = match era {
                 Era::Legacy => json!({ "tools": tools }),
@@ -211,20 +349,48 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
             {
                 return Step::Forbidden { id, tool };
             }
-            let args = match params.and_then(|p| p.get("arguments")) {
+            let mut args = match params.and_then(|p| p.get("arguments")) {
                 None | Some(Value::Null) => Map::new(),
                 Some(Value::Object(map)) => map.clone(),
                 Some(_) => {
                     return Step::Reply(error(id, INVALID_PARAMS, "arguments must be an object"));
                 }
             };
-            let progress_token = params
-                .and_then(|p| p.get("_meta"))
-                .and_then(|m| m.get("progressToken"))
-                .filter(|v| v.is_string() || v.is_number())
-                .cloned();
+            let requested = params.and_then(|p| p.get("task"));
+            if era == Era::Modern && requested.is_some() && !modern_tasks {
+                return Step::Reply(error(
+                    id,
+                    -32021,
+                    "Declare the tasks extension in clientCapabilities",
+                ));
+            }
+            let automatic = modern_tasks
+                && crate::tasks::supported(name)
+                && args.get("wait") != Some(&Value::Bool(false));
+            let defaults = json!({});
+            let task = if let Some(request) = requested.or_else(|| automatic.then_some(&defaults)) {
+                if !crate::tasks::supported(name)
+                    || !request.is_object()
+                    || request
+                        .get("ttl")
+                        .is_some_and(|t| !t.is_null() && t.as_u64().is_none())
+                {
+                    return Step::Reply(error(
+                        id,
+                        INVALID_PARAMS,
+                        "Unsupported task or invalid ttl",
+                    ));
+                }
+                Some(json!({"tool":name,"ttl":request["ttl"],"plan_id":args.get("plan_id")}))
+            } else {
+                None
+            };
+            if task.is_some() && name == "deploy_app" && !args.contains_key("wait") {
+                args.insert("wait".into(), json!(true));
+            }
             match tool.check(profile, &args) {
                 Ok(()) => Step::Call {
+                    task,
                     id,
                     era,
                     tool,
@@ -240,6 +406,40 @@ pub fn dispatch(line: &str, profile: Profile) -> Step {
             &format!("method not found: {other}"),
         )),
     }
+}
+
+pub fn missing_resource(id: Value, era: Era) -> Value {
+    error(
+        id,
+        if era == Era::Modern {
+            INVALID_PARAMS
+        } else {
+            -32002
+        },
+        "Resource unavailable",
+    )
+}
+
+pub fn cache_response(id: Value, era: Era, result: Value) -> Value {
+    ok(
+        id,
+        if era == Era::Modern {
+            finish_modern(result, true)
+        } else {
+            result
+        },
+    )
+}
+
+pub fn response(id: Value, era: Era, result: Value) -> Value {
+    ok(
+        id,
+        if era == Era::Modern {
+            finish_modern(result, false)
+        } else {
+            result
+        },
+    )
 }
 
 pub fn ok(id: Value, result: Value) -> Value {
@@ -316,7 +516,7 @@ mod tests {
         );
         assert_eq!(known["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(known["result"]["serverInfo"]["name"], "hoplet");
-        assert_eq!(known["result"]["capabilities"], json!({ "tools": {} }));
+        assert_eq!(known["result"]["capabilities"], capabilities(false));
         assert!(known["result"].get("resultType").is_none());
         assert!(known["result"].get("_meta").is_none());
 
@@ -356,7 +556,7 @@ mod tests {
                 "2024-11-05"
             ])
         );
-        assert_eq!(dr["capabilities"], json!({ "tools": {} }));
+        assert_eq!(dr["capabilities"], modern_capabilities());
         assert_eq!(dr["_meta"][SERVER_INFO_META_KEY]["name"], "hoplet");
         let instr = dr["instructions"].as_str().unwrap();
         assert!(instr.contains("hoplet_plan_config"));
@@ -529,7 +729,7 @@ mod tests {
         );
         assert_eq!(
             reply(
-                r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"unknown/list"}"#,
                 Profile::Local
             )["error"]["code"],
             METHOD_NOT_FOUND

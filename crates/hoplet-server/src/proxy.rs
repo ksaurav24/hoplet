@@ -696,6 +696,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
     .await
     .context("reading routes")?;
 
+    let mut applied_routes = HashMap::<String, u32>::new();
     let mut host_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut routes: Vec<Route> = Vec::new();
     for r in &rows {
@@ -744,6 +745,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
                 .get::<Option<String>, _>("static_config_json")
                 .and_then(|j| serde_json::from_str(&j).ok())
                 .unwrap_or_default();
+            *applied_routes.entry(app_id.clone()).or_default() += 1;
             routes.push(Route {
                 host,
                 tls,
@@ -765,6 +767,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
         }
 
         if sleeping {
+            *applied_routes.entry(app_id.clone()).or_default() += 1;
             routes.push(Route {
                 host,
                 tls,
@@ -798,6 +801,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
             };
             if let Some(cid) = target_cid {
                 if let Ok(Some(hp)) = state.runtime.published_port_once(&cid, target_port).await {
+                    *applied_routes.entry(app_id.clone()).or_default() += 1;
                     routes.push(Route {
                         host,
                         tls,
@@ -813,6 +817,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
                     continue;
                 }
                 if let Ok(Some(ip)) = state.runtime.container_bridge_ip(&cid).await {
+                    *applied_routes.entry(app_id.clone()).or_default() += 1;
                     routes.push(Route {
                         host,
                         tls,
@@ -840,6 +845,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
         else {
             continue;
         };
+        *applied_routes.entry(app_id.clone()).or_default() += 1;
         routes.push(Route {
             host,
             tls,
@@ -884,7 +890,7 @@ pub async fn sync(state: &AppState) -> Result<()> {
         .await
     {
         Ok(()) => {
-            state.caches.record_proxy_sync_ok();
+            state.caches.record_proxy_sync_ok(applied_routes);
             Ok(())
         }
         Err(e) => {
@@ -1404,6 +1410,8 @@ mod tests {
         sync(&state).await.unwrap();
         let st = state.caches.proxy_sync_status();
         assert_eq!(st.last_sync_ok, Some(true));
+        assert_eq!(st.applied_routes["app-root"], 1);
+        assert_eq!(st.applied_routes["app-api"], 1);
         assert!(st.last_sync_error.is_none());
 
         // Multi-path idle tracking hits the most specific app on shared.example.test.

@@ -31,7 +31,7 @@ use hoplet_api::{
     DashboardDomainRequest, Database, DatabaseCredentials, DatabaseEngineInfo, Deployment,
     DeviceLoginRequest, DiscoveredContainer, Domain, EnvVar, ErrorBody, ExchangePairingRequest,
     GithubBranch, GithubCloneToken, GithubManifest, GithubManifestComplete, GithubManifestRequest,
-    GithubRepo, GithubStatus, ImportBackupRequest, LocalImageDeployRequest,
+    GithubRepo, GithubStatus, ImportBackupRequest, IncidentBundle, LocalImageDeployRequest,
     LocalSourceDeployRequest, Me, Member, MemberWithPassword, MetricRange, MetricSeries,
     NetworkInfo, OffsiteCopy, Organization, PairedDevice, PairingCode, PasswordConfirm, Project,
     RecoveryCodes, RevealedEnvVar, ServerEvent, ServerMeta, SessionInfo, SetEnvVarRequest,
@@ -1486,6 +1486,12 @@ impl Client {
         self.get(&format!("/api/v1/apps/{}", segment(app_id))).await
     }
 
+    /// The latest diagnostic snapshot of an app: crash, OOM, failed deploy or health check.
+    pub async fn app_incident_bundle(&self, app_id: &str) -> ClientResult<IncidentBundle> {
+        self.get(&format!("/api/v1/apps/{}/incident-bundle", segment(app_id)))
+            .await
+    }
+
     pub async fn update_app(&self, app_id: &str, req: &UpdateAppRequest) -> ClientResult<App> {
         self.patch(&format!("/api/v1/apps/{}", segment(app_id)), req)
             .await
@@ -2586,6 +2592,7 @@ impl Client {
 }
 
 async fn map_error_response(res: Response, base: &str, has_token: bool) -> ClientError {
+    let task_request = res.url().path().starts_with("/api/v1/mcp/tasks");
     let status = res.status();
     let text = res.text().await.unwrap_or_default();
     if status == StatusCode::CONFLICT
@@ -2634,6 +2641,12 @@ async fn map_error_response(res: Response, base: &str, has_token: bool) -> Clien
                 ClientError::auth(message)
             }
         }
+        // Task clients distinguish insufficient role from credentials needing renewal.
+        StatusCode::FORBIDDEN if task_request => ClientError::Api {
+            status: 403,
+            code,
+            message,
+        },
         StatusCode::FORBIDDEN => ClientError::auth(message),
         StatusCode::NOT_FOUND => ClientError::not_found(message),
         StatusCode::CONFLICT => ClientError::conflict(message),

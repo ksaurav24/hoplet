@@ -13,6 +13,8 @@ Enter your server address to get one-click links for Cursor, VS Code, VS Code In
 
 <McpInstall />
 
+Using Claude Code, Cursor, Codex, or Gemini CLI? Install the [Hoplet Agent Skill](/docs/mcp/client-setup/#install-the-hoplet-agent-skill) (`skills/hoplet`) for compact, on-demand safety and operational workflows.
+
 ## Set up local stdio manually
 
 Use this when your agent needs local files (`deploy_local`, `hoplet.toml`, or snapshots) or when you want to give it a scoped API token instead of OAuth sign-in.
@@ -93,3 +95,7 @@ Read [Keep agents safe](/docs/mcp/security-and-guardrails/) before you hand out 
   <Card href="/docs/mcp/security-and-guardrails/" title="Keep agents safe" description="Roles, remote connections, approvals and untrusted logs." />
   <Card href="/docs/mcp/tools-reference/" title="MCP tools" description="Every tool, its arguments and the role it needs." />
 </Cards>
+
+## Investigate an incident
+
+Start with `diagnose_app` or read `hoplet://apps/{app_id}/incidents/latest`. Compare the reported exit state and memory limit with deployment history before proposing changes. The `diagnose-crash` prompt guides that investigation. See the [MCP reference](/docs/mcp/tools-reference) for the other runbooks, resource URIs and task methods.

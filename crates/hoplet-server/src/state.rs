@@ -42,6 +42,8 @@ pub struct NetworkSnapshot {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProxySyncStatus {
+    /// Counts from the configuration accepted on the most recent successful sync.
+    pub applied_routes: std::sync::Arc<std::collections::HashMap<String, u32>>,
     pub last_sync_ok: Option<bool>,
     pub last_sync_error: Option<String>,
     pub last_sync_at: Option<String>,
@@ -68,8 +70,9 @@ pub struct RuntimeCaches {
 }
 
 impl RuntimeCaches {
-    pub fn record_proxy_sync_ok(&self) {
+    pub fn record_proxy_sync_ok(&self, routes: std::collections::HashMap<String, u32>) {
         let mut guard = self.proxy_sync.write().unwrap_or_else(|p| p.into_inner());
+        guard.applied_routes = std::sync::Arc::new(routes);
         guard.last_sync_ok = Some(true);
         guard.last_sync_error = None;
         guard.last_sync_at = Some(now());

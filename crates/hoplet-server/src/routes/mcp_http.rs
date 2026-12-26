@@ -67,7 +67,9 @@ const HDR_NAME: &str = "mcp-name";
 /// Non-queueing concurrency limiter for in-flight `/mcp` tool calls.
 #[derive(Default)]
 pub struct McpLimiter {
-    inner: Mutex<LimiterState>,
+    inner: Arc<Mutex<LimiterState>>,
+    workers: Arc<Mutex<LimiterState>>,
+    waits: Arc<Mutex<LimiterState>>,
 }
 
 #[derive(Default)]
@@ -79,18 +81,13 @@ struct LimiterState {
 /// RAII guard that frees the global and per-token call slots on drop,
 /// including on timeout or client disconnect.
 struct McpSlot {
-    caches: Arc<RuntimeCaches>,
+    limiter: Arc<Mutex<LimiterState>>,
     token_key: String,
 }
 
 impl Drop for McpSlot {
     fn drop(&mut self) {
-        let mut st = self
-            .caches
-            .mcp_limiter
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.limiter.lock().unwrap_or_else(|p| p.into_inner());
         st.total = st.total.saturating_sub(1);
         if let Some(count) = st.by_token.get_mut(&self.token_key) {
             *count = count.saturating_sub(1);
@@ -102,11 +99,10 @@ impl Drop for McpSlot {
 }
 
 fn try_acquire_slot(caches: Arc<RuntimeCaches>, token_key: String) -> Option<McpSlot> {
-    let mut st = caches
-        .mcp_limiter
-        .inner
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    acquire(&caches.mcp_limiter.inner, token_key)
+}
+fn acquire(limiter: &Arc<Mutex<LimiterState>>, token_key: String) -> Option<McpSlot> {
+    let mut st = limiter.lock().unwrap_or_else(|p| p.into_inner());
     let per_tok = st.by_token.get(&token_key).copied().unwrap_or(0);
     if st.total >= MAX_CONCURRENT_CALLS || per_tok >= MAX_CONCURRENT_CALLS_PER_TOKEN {
         return None;
@@ -114,7 +110,10 @@ fn try_acquire_slot(caches: Arc<RuntimeCaches>, token_key: String) -> Option<Mcp
     st.total += 1;
     *st.by_token.entry(token_key.clone()).or_insert(0) += 1;
     drop(st);
-    Some(McpSlot { caches, token_key })
+    Some(McpSlot {
+        limiter: limiter.clone(),
+        token_key,
+    })
 }
 
 pub fn router() -> Router<AppState> {
@@ -443,22 +442,25 @@ fn validate_headers(headers: &HeaderMap, message: &Value) -> Result<Era, Respons
                     "Mcp-Method header must match method",
                 ));
             }
-            if method_name == "tools/call" {
+            let field = match method_name {
+                "tools/call" | "prompts/get" => Some("name"),
+                "resources/read" => Some("uri"),
+                "tasks/get" | "tasks/update" | "tasks/cancel" => Some("taskId"),
+                _ => None,
+            };
+            if let Some(field) = field {
                 let raw_name = single_header(headers, HDR_NAME)
                     .map_err(|e| header_mismatch_response(id.clone(), e))?
                     .ok_or_else(|| {
-                        header_mismatch_response(
-                            id.clone(),
-                            "Mcp-Name header is required for tools/call",
-                        )
+                        header_mismatch_response(id.clone(), "Mcp-Name header is required")
                     })?;
                 let decoded_name = decode_mcp_name(raw_name)
                     .map_err(|e| header_mismatch_response(id.clone(), e))?;
-                let body_name = params.and_then(|p| p.get("name")).and_then(Value::as_str);
+                let body_name = params.and_then(|p| p.get(field)).and_then(Value::as_str);
                 if body_name != Some(decoded_name.as_str()) {
                     return Err(header_mismatch_response(
                         id,
-                        "Mcp-Name header must match params.name",
+                        "Mcp-Name header must match the request target",
                     ));
                 }
             }
@@ -564,7 +566,46 @@ async fn handle_forbidden(
     json_rpc_response(StatusCode::OK, body)
 }
 
+fn loopback_options(state: &AppState, caller: &VerifiedCaller) -> hoplet_client::ClientOptions {
+    let mut opts =
+        hoplet_client::ClientOptions::new(format!("http://127.0.0.1:{}", state.config.listen_port));
+    opts.token = Some(caller.bearer.clone());
+    opts.user_agent = concat!("hoplet-mcp/", env!("CARGO_PKG_VERSION")).into();
+    opts.extra_headers = vec![
+        (
+            remote_mcp::INTERNAL_HEADER,
+            remote_mcp::internal_secret().to_owned(),
+        ),
+        ("x-forwarded-for", caller.client_ip.clone()),
+    ];
+
+    opts
+}
+// The worker can only update the originating credential's task. It never
+// uses this snapshot to call tools, read server data or grant authorization.
+struct WorkerLedger {
+    state: AppState,
+    auth: Auth<Viewer>,
+    _permit: McpSlot,
+}
+impl hoplet_mcp::tasks::Ledger for WorkerLedger {
+    async fn record(
+        &self,
+        id: &str,
+        update: hoplet_api::UpdateMcpTaskRequest,
+    ) -> Option<hoplet_api::McpTaskStatus> {
+        let task = match crate::mcp_tasks::update_task(&self.state, &self.auth, id, &update).await {
+            Ok(task) => task,
+            Err(_) => crate::mcp_tasks::get_task(&self.state, &self.auth, id)
+                .await
+                .ok()?,
+        };
+        Some(task.status)
+    }
+}
+
 struct ToolCall {
+    task: Option<Value>,
     id: Value,
     era: Era,
     tool: &'static Tool,
@@ -579,6 +620,7 @@ async fn run_tool_call(
     progress: Option<ProgressSink>,
 ) -> Value {
     let ToolCall {
+        task,
         id,
         era,
         tool,
@@ -593,18 +635,7 @@ async fn run_tool_call(
         .unwrap_or("unknown")
         .to_owned();
 
-    let mut opts =
-        hoplet_client::ClientOptions::new(format!("http://127.0.0.1:{}", state.config.listen_port));
-    opts.token = Some(caller.bearer);
-    opts.user_agent = concat!("hoplet-mcp/", env!("CARGO_PKG_VERSION")).into();
-    opts.extra_headers = vec![
-        (
-            remote_mcp::INTERNAL_HEADER,
-            remote_mcp::internal_secret().to_owned(),
-        ),
-        ("x-forwarded-for", caller.client_ip),
-    ];
-
+    let opts = loopback_options(&state, &caller);
     let api = match hoplet_mcp::api::Client::new(opts) {
         Ok(c) => c,
         Err(e) => {
@@ -618,6 +649,29 @@ async fn run_tool_call(
         }
     };
 
+    if let Some(body) = task {
+        let worker = api.clone();
+        let ledger = WorkerLedger {
+            state,
+            auth: caller.auth,
+            _permit: _slot,
+        };
+        return hoplet_mcp::tasks::start(api,id,era,body,progress,ledger,move |tx|async move {
+            hoplet_telemetry::count("mcp.call",tool.name);
+            let ctx = ToolContext {
+                api: &worker,
+                server_url: &caller.base,
+                wait_limit: hoplet_mcp::tasks::WAIT,
+                workspace: None,
+            };
+            let out=tools::run_tracked(&ctx,tool.name,&args,None,Some(tx)).await;
+            let is_error=out.as_ref().map_or(true,|out|out.failed);
+            if is_error{hoplet_telemetry::count("mcp.failed",tool.name);}
+            tracing::info!(tool=tool.name,connection=%conn_name,duration_ms=started.elapsed().as_millis() as u64,is_error,"remote mcp tool call");
+            out
+        })
+        .await;
+    }
     let ctx = ToolContext {
         api: &api,
         server_url: &caller.base,
@@ -809,7 +863,90 @@ async fn handle_post(
         Step::Silent | Step::Cancel { .. } => no_store(StatusCode::ACCEPTED.into_response()),
         Step::Reply(resp) => json_rpc_response(reply_status(era, &resp), resp),
         Step::Forbidden { id, tool } => handle_forbidden(&state, &caller, id, era, tool).await,
+        Step::Read { id, era, resource } => {
+            let profile = Profile::Remote {
+                role: caller.auth.role,
+            };
+            let key = caller
+                .auth
+                .token_id
+                .clone()
+                .unwrap_or_else(|| caller.auth.credential_hash.clone());
+            let Some(_slot) = try_acquire_slot(state.caches.clone(), key) else {
+                return json_rpc_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    protocol::error(id, -32000, "Too many calls"),
+                );
+            };
+            let Ok(api) = hoplet_mcp::api::Client::new(loopback_options(&state, &caller)) else {
+                return json_rpc_response(
+                    StatusCode::OK,
+                    protocol::error(id, -32603, "Resource unavailable"),
+                );
+            };
+            let result = tokio::time::timeout(
+                CALL_TIMEOUT,
+                hoplet_mcp::resources::response(&api, profile, id.clone(), era, resource),
+            )
+            .await
+            .unwrap_or_else(|_| protocol::error(id, -32603, "Resource timed out"));
+            json_rpc_response(reply_status(era, &result), result)
+        }
+        Step::Task {
+            id,
+            era,
+            request,
+            progress_token,
+        } => {
+            let Ok(api) = hoplet_mcp::api::Client::new(loopback_options(&state, &caller)) else {
+                return json_rpc_response(StatusCode::OK, hoplet_mcp::tasks::unavailable(id));
+            };
+            let key = caller
+                .auth
+                .token_id
+                .clone()
+                .unwrap_or_else(|| caller.auth.credential_hash.clone());
+            let slot = if request.method == "tasks/result" {
+                let Some(slot) = acquire(&state.caches.mcp_limiter.waits, key) else {
+                    return json_rpc_response(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        protocol::error(id, -32000, "Too many task waits"),
+                    );
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            let run = move |progress| async move {
+                let _permit = slot;
+                let task_id = request.task_id.clone();
+                let wait = request.method == "tasks/result";
+                let query = hoplet_mcp::tasks::query(&api, id.clone(), era, request, progress);
+                if !wait {
+                    return query.await;
+                }
+                tokio::time::timeout(REMOTE_WAIT_LIMIT, query)
+                    .await
+                    .unwrap_or_else(|_| {
+                        protocol::error_with_data(
+                            id,
+                            -32000,
+                            "Task still running. Retry tasks/result with the same taskId.",
+                            Some(json!({"taskId":task_id,"retryable":true,"retryAfterMs":2000})),
+                        )
+                    })
+            };
+            if let Some(token) = progress_token
+                && wants_sse(&headers)
+            {
+                let (tx, rx) = mpsc::channel(PROGRESS_CHANNEL_CAP);
+                sse_response(Box::pin(run(Some(ProgressSink::new(token, tx)))), rx)
+            } else {
+                json_rpc_response(StatusCode::OK, run(None).await)
+            }
+        }
         Step::Call {
+            task,
             id,
             era,
             tool,
@@ -821,7 +958,12 @@ async fn handle_post(
                 .token_id
                 .clone()
                 .unwrap_or_else(|| caller.auth.credential_hash.clone());
-            let Some(slot) = try_acquire_slot(state.caches.clone(), token_key) else {
+            let permit = if task.is_some() {
+                acquire(&state.caches.mcp_limiter.workers, token_key)
+            } else {
+                try_acquire_slot(state.caches.clone(), token_key)
+            };
+            let Some(slot) = permit else {
                 return json_rpc_response(
                     StatusCode::OK,
                     protocol::tool_result(
@@ -834,6 +976,7 @@ async fn handle_post(
             };
 
             let call = ToolCall {
+                task,
                 id,
                 era,
                 tool,
@@ -899,6 +1042,7 @@ mod tests {
         }
         async fn health(&self, _: &str) -> anyhow::Result<Option<Health>> {
             Ok(Some(Health {
+                previous_uptime_secs: None,
                 state: ContainerState::Running,
                 restart_count: 0,
                 oom_killed: false,
@@ -1139,6 +1283,248 @@ mod tests {
             "method": method,
             "params": params,
         })
+    }
+
+    #[tokio::test]
+    async fn task_and_context_round_trip_through_oauth_loopback() {
+        let srv = start_server(ServerMode::Full, true).await;
+        let client = http();
+        let token = insert_oauth_connection(
+            &srv.state,
+            "task-conn",
+            "owner",
+            "Test",
+            "developer",
+            &format!("{}/mcp", srv.base),
+        )
+        .await;
+        let rpc = async |method: &str, params: Value| {
+            post_mcp(
+                &client,
+                &srv.base,
+                Some(&token),
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+                &[],
+            )
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()
+        };
+        for (method, field, count) in [
+            ("resources/list", "resources", 2),
+            ("resources/templates/list", "resourceTemplates", 5),
+            ("prompts/list", "prompts", 5),
+        ] {
+            let response = rpc(method, json!({})).await;
+            assert_eq!(response["result"][field].as_array().unwrap().len(), count);
+        }
+        let prompt = rpc(
+            "prompts/get",
+            json!({"name":"diagnose-crash","arguments":{"app_id":"web"}}),
+        )
+        .await;
+        assert!(
+            prompt["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("diagnose_app")
+        );
+        let health = rpc("resources/read", json!({"uri":"hoplet://server/health"})).await;
+        assert_eq!(
+            health["result"]["contents"][0]["uri"], "hoplet://server/health",
+            "{health}"
+        );
+        // A nonexistent app exercises detached failure without starting a real build.
+        let response = rpc(
+            "tools/call",
+            json!({"name":"deploy_app","arguments":{"app":"nonexistent"},"task":{}}),
+        )
+        .await;
+        let task = &response["result"]["task"];
+        assert_eq!(task["status"], "working", "{response}");
+        let params = json!({"taskId":task["taskId"]});
+        let result =
+            tokio::time::timeout(Duration::from_secs(10), rpc("tasks/result", params.clone()))
+                .await
+                .unwrap();
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        assert_eq!(
+            result["result"]["structuredContent"]["code"], "operation_failed",
+            "{result}"
+        );
+        let get = rpc("tasks/get", params).await;
+        assert_eq!(get["result"]["status"], "failed");
+        assert!(get["result"].get("result").is_none());
+        let list = rpc("tasks/list", json!({})).await;
+        assert_eq!(list["result"]["tasks"][0]["taskId"], task["taskId"]);
+    }
+
+    #[tokio::test]
+    async fn modern_tasks_require_opt_in_and_preserve_tool_errors() {
+        let srv = start_server(ServerMode::Full, true).await;
+        let client = http();
+        let token = insert_oauth_connection(
+            &srv.state,
+            "modern-tasks",
+            "owner",
+            "Test",
+            "developer",
+            &format!("{}/mcp", srv.base),
+        )
+        .await;
+        let rpc = async |method: &str, target: &str, mut params: Value, opt_in: bool| {
+            if opt_in {
+                params["_meta"] = json!({"io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}});
+            }
+            post_mcp(
+                &client,
+                &srv.base,
+                Some(&token),
+                modern_body(1, method, params),
+                &[
+                    (HDR_PROTOCOL_VERSION, MODERN_VER),
+                    (HDR_METHOD, method),
+                    (HDR_NAME, target),
+                ],
+            )
+            .await
+            .json::<Value>()
+            .await
+            .unwrap()
+        };
+        let missing = rpc("tasks/get", "unknown", json!({"taskId":"unknown"}), false).await;
+        assert_eq!(missing["error"]["code"], -32021, "{missing}");
+        let invalid = rpc(
+            "resources/read",
+            "hoplet://bad",
+            json!({"uri":"hoplet://bad"}),
+            false,
+        )
+        .await;
+        assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+        let health = rpc(
+            "resources/read",
+            "hoplet://server/health",
+            json!({"uri":"hoplet://server/health"}),
+            false,
+        )
+        .await;
+        assert_eq!(health["result"]["ttlMs"], 0);
+        let created = rpc(
+            "tools/call",
+            "deploy_app",
+            json!({"name":"deploy_app","arguments":{"app":"no-such-app"}}),
+            true,
+        )
+        .await;
+        assert_eq!(created["result"]["resultType"], "task", "{created}");
+        let id = created["result"]["taskId"].as_str().unwrap();
+        let held: Vec<_> = (0..MAX_CONCURRENT_CALLS_PER_TOKEN)
+            .filter_map(|_| acquire(&srv.state.caches.mcp_limiter.workers, "modern-tasks".into()))
+            .collect();
+        assert!(!held.is_empty());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let reply = rpc("tasks/get", id, json!({"taskId":id}), true).await;
+                if reply["result"]["status"] != "working" {
+                    assert_eq!(reply["result"]["status"], "completed", "{reply}");
+                    assert_eq!(reply["result"]["result"]["isError"], true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn detached_ledger_survives_oauth_expiry_without_extending_access() {
+        use hoplet_api::{CreateMcpTaskRequest, McpTaskStatus, UpdateMcpTaskRequest};
+        use hoplet_mcp::tasks::Ledger;
+        let srv = start_server(ServerMode::Full, true).await;
+        let resource = format!("{}/mcp", srv.base);
+        let token = insert_oauth_connection(
+            &srv.state,
+            "expiring",
+            "owner",
+            "Test",
+            "developer",
+            &resource,
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let auth = auth::mcp_principal(&srv.state, &headers, None, &resource)
+            .await
+            .unwrap();
+        let task = crate::mcp_tasks::create_task(
+            &srv.state,
+            &auth,
+            &CreateMcpTaskRequest {
+                tool: "deploy_app".into(),
+                ttl: Some(u64::MAX),
+                plan_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.ttl, 86_400_000);
+        for _ in 0..100 {
+            crate::mcp_tasks::create_task(
+                &srv.state,
+                &auth,
+                &CreateMcpTaskRequest {
+                    tool: "deploy_app".into(),
+                    ttl: None,
+                    plan_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let page = crate::mcp_tasks::list_tasks(&srv.state, &auth, None)
+            .await
+            .unwrap();
+        assert_eq!(page.tasks.len(), 100);
+        assert!(page.next_cursor.is_some());
+        let next = crate::mcp_tasks::list_tasks(&srv.state, &auth, page.next_cursor.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(next.tasks.len(), 1);
+        assert!(next.next_cursor.is_none());
+        assert!(
+            !page
+                .tasks
+                .iter()
+                .any(|t| t.task_id == next.tasks[0].task_id)
+        );
+        let ledger = WorkerLedger {
+            auth,
+            _permit: acquire(&srv.state.caches.mcp_limiter.workers, "expiring".into()).unwrap(),
+            state: srv.state.clone(),
+        };
+        sqlx::query("UPDATE oauth_tokens SET expires_at='2000-01-01T00:00:00.000Z' WHERE token_id='expiring'").execute(&srv.state.db).await.unwrap();
+        assert!(
+            auth::mcp_principal(&srv.state, &headers, None, &resource)
+                .await
+                .is_err()
+        );
+        let status = ledger
+            .record(
+                &task.task_id,
+                UpdateMcpTaskRequest {
+                    status: McpTaskStatus::Completed,
+                    stage: "done".into(),
+                    result: Some(json!({"deployment_id":"dep-1"})),
+                },
+            )
+            .await;
+        assert_eq!(status, Some(McpTaskStatus::Completed));
     }
 
     #[tokio::test]

@@ -5,5 +5,8 @@
 pub mod api;
 pub mod error;
 pub mod ops;
+pub mod prompts;
 pub mod protocol;
+pub mod resources;
+pub mod tasks;
 pub mod tools;

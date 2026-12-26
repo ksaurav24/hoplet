@@ -1,6 +1,6 @@
 ---
 title: API endpoints
-description: All 164 endpoints, the role each one needs, and which refuse API tokens.
+description: All 172 endpoints, the role each one needs, and which refuse API tokens.
 ---
 
 {/* Generated from crates/hoplet-server/src/routes by `node scripts/sync-api-reference.mjs`. Do not edit by hand. */}
@@ -110,6 +110,9 @@ Every path starts with `/api/v1`. **Signed in** means the endpoint refuses API t
 | `POST /apps/{id}/start` | Developer | Start a stopped or failed app, reusing its most recent built image or static release when available |
 | `POST /apps/{id}/restart` | Developer | Restart an app with a zero-downtime swap reusing its current image |
 | `POST /apps/{id}/stop` | Developer | Stop an app's containers and take it off the proxy |
+| `GET /apps/{id}/redacted-logs` | Viewer | Bounded, non-streaming log tail for read-only agent context |
+| `GET /apps/{id}/incident-bundle` | Viewer | One diagnostic snapshot of an app for debugging a crash, OOM kill, failed deploy or failed health check |
+| `GET /incidents/{incident_id}` | Viewer | The latest bundle for an incident id taken from an earlier bundle |
 | `GET /apps/{id}/logs` | Viewer | The running container's output as server-sent events: the last `tail` lines, then live output when `follow=true` |
 | `GET /apps/{id}/compose/services` | Viewer | List all services in a Docker Compose app with live container state, ports, and usage |
 | `POST /apps/{id}/compose/services/{service}/{action}` | Developer | Start, stop, or restart an individual service inside a Docker Compose stack |
@@ -252,3 +255,8 @@ Every path starts with `/api/v1`. **Signed in** means the endpoint refuses API t
 | `GET /oauth/requests/{id}` | Viewer | Load a pending OAuth authorization request for the browser consent page |
 | `POST /oauth/requests/{id}/approve` | Viewer | Approve a pending OAuth request and return the client redirect URI with an authorization code |
 | `POST /oauth/requests/{id}/deny` | Viewer | Deny a pending OAuth request and return the client redirect URI with `access_denied` |
+| `POST /mcp/tasks` | Developer | Create a tracked working MCP task scoped to the caller's credential |
+| `GET /mcp/tasks` | Viewer | List MCP tasks owned by the caller's credential, newest first |
+| `GET /mcp/tasks/{id}` | Viewer | Fetch one MCP task owned by the caller's credential |
+| `POST /mcp/tasks/{id}` | Developer | Update the caller's own working MCP task with allowlisted result fields |
+| `POST /mcp/tasks/{id}/cancel` | Developer | Cancel a safe-wait MCP task (`deploy_app` monitoring or `input_required`) |

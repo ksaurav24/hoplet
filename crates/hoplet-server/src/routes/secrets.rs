@@ -400,6 +400,7 @@ mod m09_regression_tests {
         }
         async fn health(&self, _: &str) -> anyhow::Result<Option<Health>> {
             Ok(Some(Health {
+                previous_uptime_secs: None,
                 state: ContainerState::Running,
                 restart_count: 0,
                 oom_killed: false,

@@ -2,7 +2,9 @@
 //!
 //! Timestamps are RFC 3339 UTC strings. Ids are UUIDv7 strings.
 
+pub mod incident;
 pub mod spec;
+pub use incident::*;
 pub use spec::*;
 
 use serde::{Deserialize, Serialize};
@@ -384,6 +386,103 @@ pub struct ApproveOauthRequest {
 #[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
 pub struct OauthRedirect {
     pub redirect_to: String,
+}
+
+// --------------------------------------------------------------- MCP tasks
+
+/// Lifecycle state of a tracked MCP task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum McpTaskStatus {
+    Working,
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl McpTaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            McpTaskStatus::Working => "working",
+            McpTaskStatus::InputRequired => "input_required",
+            McpTaskStatus::Completed => "completed",
+            McpTaskStatus::Failed => "failed",
+            McpTaskStatus::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "working" => McpTaskStatus::Working,
+            "input_required" => McpTaskStatus::InputRequired,
+            "completed" => McpTaskStatus::Completed,
+            "failed" => McpTaskStatus::Failed,
+            "cancelled" => McpTaskStatus::Cancelled,
+            _ => return None,
+        })
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            McpTaskStatus::Completed | McpTaskStatus::Failed | McpTaskStatus::Cancelled
+        )
+    }
+}
+
+/// Flat MCP task object returned by `/api/v1/mcp/tasks` endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct McpTask {
+    pub task_id: String,
+    pub status: McpTaskStatus,
+    pub created_at: String,
+    pub last_updated_at: String,
+    /// Task TTL in milliseconds.
+    pub ttl: u64,
+    pub progress: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "plan_id")]
+    pub plan_id: Option<String>,
+}
+
+/// Response wrapper for `GET /api/v1/mcp/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct McpTaskList {
+    #[serde(
+        default,
+        rename = "nextCursor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<String>,
+    pub tasks: Vec<McpTask>,
+}
+
+/// Request body for `POST /api/v1/mcp/tasks`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct CreateMcpTaskRequest {
+    pub tool: String,
+    /// Optional TTL in milliseconds (defaults to 24 hours, capped at 24 hours).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+}
+
+/// Request body for `POST /api/v1/mcp/tasks/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(utoipa::ToSchema))]
+pub struct UpdateMcpTaskRequest {
+    pub status: McpTaskStatus,
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

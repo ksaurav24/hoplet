@@ -16,8 +16,8 @@ use futures_util::{Stream, StreamExt};
 use hoplet_api::{
     Access, AddDomainRequest, App, AppStatus, AppWebhook, BulkSetEnvRequest, ComposeFileView,
     ComposeServiceStatus, CreateAppRequest, Deployment, DeploymentEndEvent, DeploymentLogPage,
-    DeploymentStatus, Domain, EnvVar, ErrorBody, LogLine, LogStreamStatusEvent, RevealedEnvVar,
-    SetEnvVarRequest, SourceKind, TlsMode, UpdateAppRequest,
+    DeploymentStatus, Domain, EnvVar, ErrorBody, IncidentBundle, LogLine, LogStreamStatusEvent,
+    RevealedEnvVar, SetEnvVarRequest, SourceKind, TlsMode, UpdateAppRequest,
 };
 use serde::Deserialize;
 use sqlx::Row;
@@ -48,6 +48,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(restart_app))
         .routes(routes!(stop_app))
         .routes(routes!(app_logs))
+        .routes(routes!(app_incident_bundle))
+        .routes(routes!(get_incident))
+        .routes(routes!(redacted_logs))
         .routes(routes!(list_deployments))
         .routes(routes!(get_deployment))
         .routes(routes!(rollback))
@@ -2493,6 +2496,58 @@ fn parse_since(raw: &str) -> ApiResult<i64> {
     ))
 }
 
+/// Bounded, non-streaming log tail for read-only agent context.
+#[utoipa::path(get,path="/api/v1/apps/{id}/redacted-logs",tag="apps",
+    params(("id"=String,Path),("tail"=Option<u32>,Query)),
+    responses((status=200,body=Vec<String>),(status=404,body=ErrorBody)))]
+async fn redacted_logs(
+    State(state): State<AppState>,
+    auth: Auth<Viewer>,
+    Path(id): Path<String>,
+    Query(q): Query<AppLogQuery>,
+) -> ApiResult<Json<Vec<String>>> {
+    Ok(Json(
+        crate::incident::redacted_logs(
+            &state,
+            &auth.org_id,
+            &id,
+            q.tail.unwrap_or(200).clamp(1, 1001),
+        )
+        .await?,
+    ))
+}
+
+/// One diagnostic snapshot of an app for debugging a crash, OOM kill, failed
+/// deploy or failed health check. Environment values and secrets never appear;
+/// log lines are redacted and marked untrusted.
+#[utoipa::path(get, path = "/api/v1/apps/{id}/incident-bundle", tag = "apps",
+    params(("id" = String, Path)),
+    responses((status = 200, body = IncidentBundle), (status = 404, body = ErrorBody)))]
+async fn app_incident_bundle(
+    State(state): State<AppState>,
+    auth: Auth<Viewer>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<IncidentBundle>> {
+    Ok(Json(
+        crate::incident::build(&state, &auth.org_id, &id).await?,
+    ))
+}
+
+/// The latest bundle for an incident id taken from an earlier bundle. Only the
+/// current incident is kept, so an id for an older one returns 404.
+#[utoipa::path(get, path = "/api/v1/incidents/{incident_id}", tag = "apps",
+    params(("incident_id" = String, Path)),
+    responses((status = 200, body = IncidentBundle), (status = 404, body = ErrorBody)))]
+async fn get_incident(
+    State(state): State<AppState>,
+    auth: Auth<Viewer>,
+    Path(incident_id): Path<String>,
+) -> ApiResult<Json<IncidentBundle>> {
+    Ok(Json(
+        crate::incident::find_incident(&state, &auth.org_id, &incident_id).await?,
+    ))
+}
+
 /// The running container's output as server-sent events: the last `tail` lines,
 /// then live output when `follow=true`. Each `log` event's data is a `LogLine`.
 #[utoipa::path(get, path = "/api/v1/apps/{id}/logs", tag = "apps",
@@ -2576,6 +2631,7 @@ async fn app_logs(
         tail: q.tail.unwrap_or(200).clamp(1, 10_000),
         follow: q.follow.unwrap_or(true),
         since,
+        until: None,
         timestamps: q.timestamps.unwrap_or(false),
     };
     let grep = q.grep.map(|g| g.to_lowercase()).filter(|g| !g.is_empty());

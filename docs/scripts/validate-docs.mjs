@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  parseRustMcpRegistry,
+  parseRustMcpCatalog,
   renderMcpToolsReference,
 } from './mcp-registry.mjs';
 
@@ -42,16 +42,17 @@ const allMdxText = mdxFiles
   .join('\n');
 
 // 1. Verify MCP documentation is strictly synchronized with crates/hoplet-mcp/src/tools.rs
-const { tools } = parseRustMcpRegistry(repoRoot);
+const mcpCatalog = parseRustMcpCatalog(repoRoot);
+const { tools } = mcpCatalog;
 const toolNames = tools.map((t) => t.name);
 
 const toolsRefPath = path.join(contentRoot, 'mcp', 'tools-reference.mdx');
 const toolsRefActual = fs.readFileSync(toolsRefPath, 'utf8');
-const toolsRefExpected = renderMcpToolsReference(tools);
+const toolsRefExpected = renderMcpToolsReference(mcpCatalog);
 if (toolsRefActual !== toolsRefExpected) {
   throw new Error(
     `MCP tools reference drift detected in ${path.relative(repoRoot, toolsRefPath)}.\n` +
-      'Run `node docs/scripts/sync-mcp-reference.mjs` to regenerate from crates/hoplet-mcp/src/tools.rs.',
+      'Run `node docs/scripts/sync-mcp-reference.mjs` to regenerate from crates/hoplet-mcp/src/{tools,resources,prompts}.rs.',
   );
 }
 
@@ -188,6 +189,151 @@ if (missingAssets.length > 0) {
 }
 console.log(
   `✓ All ${declaredAssets.size} release asset names from docs/lib/downloads.ts appear in .github/workflows/release.yml (or scripts it calls).`,
+);
+
+// 5d. Verify skills/hoplet/ hub-and-spoke skill pack stays in sync with MCP tools, CLI commands/flags, and schemas
+const skillsRoot = path.join(repoRoot, 'skills', 'hoplet');
+const entrySkillPath = path.join(skillsRoot, 'SKILL.md');
+if (!fs.existsSync(entrySkillPath)) {
+  throw new Error(`Missing ${path.relative(repoRoot, entrySkillPath)}.`);
+}
+const entrySkillText = fs.readFileSync(entrySkillPath, 'utf8');
+const fmMatch = entrySkillText.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
+if (!fmMatch) {
+  throw new Error('skills/hoplet/SKILL.md is missing YAML frontmatter.');
+}
+const fmName = fmMatch[1].match(/^name:\s*(.+)$/m)?.[1]?.trim();
+const fmDesc = fmMatch[1].match(/^description:\s*(.+)$/m)?.[1]?.trim();
+if (fmName !== 'hoplet' || !fmDesc) {
+  throw new Error('skills/hoplet/SKILL.md frontmatter must set `name: hoplet` and a non-empty `description`.');
+}
+const approxTokens = Math.ceil(entrySkillText.trim().split(/\s+/).length * 1.35);
+if (approxTokens > 650) {
+  throw new Error(
+    `skills/hoplet/SKILL.md is too large (~${approxTokens} estimated tokens; keep <= 650 and move details into subskills/).`,
+  );
+}
+
+const requiredSubskills = [
+  'setup-and-connect.md',
+  'deploy-and-config.md',
+  'databases-and-backups.md',
+  'debug-and-operate.md',
+];
+for (const sub of requiredSubskills) {
+  const subPath = path.join(skillsRoot, 'subskills', sub);
+  if (!fs.existsSync(subPath)) {
+    throw new Error(`Missing required sub-skill ${path.relative(repoRoot, subPath)}.`);
+  }
+  if (!entrySkillText.includes(`subskills/${sub}`)) {
+    throw new Error(`skills/hoplet/SKILL.md does not route to subskills/${sub}.`);
+  }
+}
+
+const skillFiles = walk(skillsRoot, '.md');
+const toolNameSet = new Set(toolNames);
+
+// Generated and compared with the live Clap tree by hoplet-cli/tests/skill_commands.rs.
+const cliTree = JSON.parse(fs.readFileSync(path.join(docsRoot, 'scripts/skill-commands.json'), 'utf8'));
+const groups = new Set(Object.keys(cliTree).filter(k => k.includes(' ')).map(k => k.slice(0,k.lastIndexOf(' '))));
+const toolRefPattern = /`([a-z]+_[a-z0-9_]+)`/g;
+const nonTools = new Set(['backup_failed','build_type','build_where','compose_path','compose_service','pending_approval','plan_id']);
+const schemaRefPattern =
+  /(?:https:\/\/raw\.githubusercontent\.com\/hoplet-org\/hoplet\/main\/)?(docs\/public\/schema\/[A-Za-z0-9._-]+)/g;
+const relMdLinkPattern = /\]\((?!https?:\/\/|\/|#)([^)\s#]+\.md)(?:#[^)\s]*)?\)/g;
+
+const promptNames = new Set(mcpCatalog.prompts.map(p => p.name));
+const resourcePatterns = [
+  ...mcpCatalog.resources.map(r => r.uri),
+  ...mcpCatalog.resourceTemplates.map(r => r.uriTemplate),
+].map(uri => new RegExp('^' + uri.replace('{?tail}', '(?:\\?tail=[1-9][0-9]{0,2}|\\?tail=1000)?')
+  .replace(/\{[a-z_]+\}/g, '[^/?#]+') + '$'));
+const skillErrors = [];
+for (const file of skillFiles) {
+  const rel = path.relative(repoRoot, file);
+  const text = fs.readFileSync(file, 'utf8');
+
+  for (const [, uri] of text.matchAll(/`(hoplet:\/\/[^`]+)`/g)) {
+    if (!resourcePatterns.some(pattern => pattern.test(uri))) skillErrors.push(`${rel}: unknown resource ${uri}`);
+  }
+  for (const [, name] of text.matchAll(/(?:prompt\s+`([a-z0-9-]+)`)/gi)) {
+    if (!promptNames.has(name)) skillErrors.push(`${rel}: unknown prompt ${name}`);
+  }
+
+  // Relative markdown links inside skills/hoplet/
+  for (const m of text.matchAll(relMdLinkPattern)) {
+    const resolved = path.resolve(path.dirname(file), m[1]);
+    if (!fs.existsSync(resolved)) {
+      skillErrors.push(`${rel}: broken relative link "${m[1]}"`);
+    }
+  }
+
+  // Schema paths & raw GitHub schema URLs
+  for (const m of text.matchAll(schemaRefPattern)) {
+    const schemaFile = path.join(repoRoot, m[1]);
+    if (!fs.existsSync(schemaFile)) {
+      skillErrors.push(`${rel}: missing schema file "${m[1]}"`);
+    }
+  }
+
+  // MCP tool names
+  for (const m of text.matchAll(toolRefPattern)) {
+    if (!nonTools.has(m[1]) && !toolNameSet.has(m[1])) {
+      skillErrors.push(`${rel}: unknown MCP tool "${m[1]}"`);
+    }
+  }
+
+  // CLI subcommands & flags on `hoplet <cmd> ...` invocations
+  const lines = text.split('\n');
+  let logicalLines = [];
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim();
+    while (line.endsWith('\\') && i + 1 < lines.length) {
+      line = `${line.slice(0, -1).trim()} ${lines[++i].trim()}`;
+    }
+    logicalLines.push(line);
+  }
+  const candidates = [...logicalLines];
+  for (const m of text.matchAll(/`(hoplet\s+[^`]+)`/g)) {
+    candidates.push(m[1]);
+  }
+  for (const raw of candidates) {
+    // Strip leading shell pipes / prompts / comments
+    if (raw.startsWith('#')) continue;
+    const hopletMatch = raw.match(/(?:^|[|;&]\s*|\$\(\s*)hoplet\s+([a-z][a-z0-9-]*)(.*)/);
+    if (!hopletMatch) continue;
+    const sub = hopletMatch[1];
+    const rest = hopletMatch[2];
+    let command = sub;
+    const words = rest.split(/\s*(?:\||&&|;|\)|#)/)[0].trim().split(/\s+/);
+    const flags = new Set(cliTree['']);
+    const used = [];
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i];
+      if (word.startsWith('-')) {
+        used.push(word.split('=')[0]);
+        if (['--node', '--context', '--server', '--output', '-o'].includes(word)) i++;
+      } else if (groups.has(command) && /^[a-z][a-z0-9-]*$/.test(word)) {
+        for (const flag of cliTree[command]) flags.add(flag);
+        command += ' ' + word;
+      }
+    }
+    if (!Object.hasOwn(cliTree, command)) {
+      skillErrors.push(`${rel}: unknown CLI command "hoplet ${command}"`);
+      continue;
+    }
+    for (const flag of cliTree[command]) flags.add(flag);
+    for (const flag of used) {
+      if (!flags.has(flag)) skillErrors.push(`${rel}: unknown CLI flag "${flag}" on "hoplet ${command}"`);
+    }
+  }
+}
+
+if (skillErrors.length > 0) {
+  throw new Error(`Agent skill drift detected in skills/hoplet/:\n${[...new Set(skillErrors)].join('\n')}`);
+}
+console.log(
+  `✓ skills/hoplet/ (${skillFiles.length} files, SKILL.md ~${approxTokens} est. tokens) matches MCP tools, CLI commands/flags, and schemas.`,
 );
 
 if (sourceOnly) {

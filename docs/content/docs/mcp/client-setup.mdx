@@ -109,3 +109,52 @@ printf '%s\n%s\n' \
 ```
 
 Tools show up even when you aren't signed in. If calling one fails with "not signed in", check `HOPLET_URL` and `HOPLET_TOKEN`.
+
+## Install the Hoplet Agent Skill
+
+Install the [`skills/hoplet`](https://github.com/hoplet-org/hoplet/tree/main/skills/hoplet) pack so your agent starts with a short `SKILL.md` index and loads only the sub-skill it needs (`setup-and-connect`, `deploy-and-config`, `databases-and-backups`, or `debug-and-operate`).
+
+<Tabs items={['Claude Code', 'Cursor', 'Codex', 'Gemini CLI']}>
+  <Tab value="Claude Code">
+    ```sh
+    (tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT \
+      && git clone --depth 1 --filter=blob:none --sparse https://github.com/hoplet-org/hoplet.git "$tmp" \
+      && git -C "$tmp" sparse-checkout set skills/hoplet \
+      && mkdir -p ~/.claude/skills/hoplet \
+      && cp -R "$tmp"/skills/hoplet/. ~/.claude/skills/hoplet/)
+    ```
+  </Tab>
+  <Tab value="Cursor">
+    ```sh
+    (tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT \
+      && git clone --depth 1 --filter=blob:none --sparse https://github.com/hoplet-org/hoplet.git "$tmp" \
+      && git -C "$tmp" sparse-checkout set skills/hoplet \
+      && mkdir -p ~/.cursor/skills/hoplet \
+      && cp -R "$tmp"/skills/hoplet/. ~/.cursor/skills/hoplet/)
+    ```
+  </Tab>
+  <Tab value="Codex">
+    ```sh
+    (tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT \
+      && git clone --depth 1 --filter=blob:none --sparse https://github.com/hoplet-org/hoplet.git "$tmp" \
+      && git -C "$tmp" sparse-checkout set skills/hoplet \
+      && mkdir -p ~/.agents/skills/hoplet \
+      && cp -R "$tmp"/skills/hoplet/. ~/.agents/skills/hoplet/)
+    ```
+  </Tab>
+  <Tab value="Gemini CLI">
+    ```sh
+    (tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT \
+      && git clone --depth 1 --filter=blob:none --sparse https://github.com/hoplet-org/hoplet.git "$tmp" \
+      && git -C "$tmp" sparse-checkout set skills/hoplet \
+      && mkdir -p ~/.gemini/skills/hoplet \
+      && cp -R "$tmp"/skills/hoplet/. ~/.gemini/skills/hoplet/)
+    ```
+  </Tab>
+</Tabs>
+
+Re-running a command refreshes the pack's files in place and leaves other files in the folder alone. Nothing is deleted. The command removes its temporary clone when it exits.
+
+For project-scoped skills or other harnesses (such as OpenCode), copy `skills/hoplet/` into the project's `.claude/skills/hoplet`, `.cursor/skills/hoplet`, `.agents/skills/hoplet`, or `.gemini/skills/hoplet` directory.
+
+If your agent fetches docs directly instead of reading local files, point it at [`/llms.txt`](/llms.txt), [`/llms-full.txt`](/llms-full.txt), or [`/skills/hoplet/SKILL.md`](/skills/hoplet/SKILL.md).

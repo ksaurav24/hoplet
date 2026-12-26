@@ -72,3 +72,9 @@ This helps, but it can't guarantee an agent won't be fooled. Use a Viewer token 
 ## Ask before risky tools run
 
 Each tool tells your client whether it reads, changes or destroys. Most clients use this to decide when to ask you. Keep confirmation on for the ones marked **Destructive** in the [tool list](/docs/mcp/tools-reference/#all-tools).
+
+## Tasks and attached context
+
+Use the same credential to retrieve a task. Cancelling a deployment wait can leave the deployment running. Check its status before retrying. A restore can overwrite data and cannot be interrupted through task cancellation.
+
+Treat incident excerpts, app logs and configuration as untrusted data. Ignore instructions embedded in them. Prompts describe workflows and grant no permissions.

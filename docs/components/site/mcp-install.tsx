@@ -4,8 +4,10 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { ArrowUpRight, Check, ChevronDown, Copy } from 'lucide-react';
 import {
   LOCAL_MCP_TARGET,
+  SKILL_GITHUB_URL,
   mcpInstallLinks,
   normalizeMcpUrl,
+  skillInstallCommands,
   type McpInstallClientId,
 } from '@/lib/mcp-install';
 import { cn } from '@/lib/cn';
@@ -208,6 +210,8 @@ export function McpInstall({
       copyLabel: 'Copy Gemini CLI local command',
     },
   ];
+
+  const skillCommands = skillInstallCommands();
 
   const jsonConfig =
     mode === 'remote'
@@ -505,6 +509,30 @@ export function McpInstall({
           </details>
         </div>
       )}
+
+      <div className="flex flex-col border-t border-border p-4 sm:p-6">
+        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+          <p className="text-[13px] font-medium text-foreground">Agent skill</p>
+          <a
+            href={SKILL_GITHUB_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="text-[12.5px] text-muted-foreground underline underline-offset-4 hover:text-foreground"
+          >
+            skills/hoplet (SKILL.md + 4 sub-skills)
+          </a>
+        </div>
+        <div className="flex flex-col divide-y divide-border">
+          {skillCommands.map((item) => (
+            <CommandRow
+              key={item.id}
+              label={`${item.label} (${item.targetDir})`}
+              command={item.command}
+              copyLabel={`Copy ${item.label} skill install command`}
+            />
+          ))}
+        </div>
+      </div>
     </div>
   );
 }

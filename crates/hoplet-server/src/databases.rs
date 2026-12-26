@@ -551,6 +551,7 @@ mod tests {
             async fn health(&self, id: &str) -> Result<Option<crate::runtime::Health>> {
                 if id == "cid-db-live" {
                     Ok(Some(crate::runtime::Health {
+                        previous_uptime_secs: None,
                         state: ContainerState::Running,
                         restart_count: 0,
                         oom_killed: false,

@@ -17,7 +17,7 @@ pub struct SetupArgs {
     /// Server address, e.g. https://hoplet.example.com or http://127.0.0.1:7460
     pub url: String,
     /// One-time setup token printed by `hoplet-server setup-token`.
-    #[arg(long)]
+    #[arg(long, env = "HOPLET_SETUP_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// Owner display name.
     #[arg(long)]
@@ -25,8 +25,8 @@ pub struct SetupArgs {
     /// Owner email address.
     #[arg(long)]
     pub email: Option<String>,
-    /// Owner password (at least 10 characters). Prefer interactive prompt.
-    #[arg(long)]
+    /// Owner password (at least 10 characters). Prefer interactive prompt or `HOPLET_SETUP_PASSWORD`.
+    #[arg(long, env = "HOPLET_SETUP_PASSWORD", hide_env_values = true)]
     pub password: Option<String>,
     /// Organization name.
     #[arg(long)]
@@ -273,4 +273,29 @@ pub async fn run(
         crate::telemetry::show_server_notice(&api).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn setup_secrets_accept_env_vars_and_hide_values() {
+        let cmd = crate::Cli::command();
+        let setup = cmd
+            .find_subcommand("setup")
+            .expect("setup subcommand exists");
+        let token = setup
+            .get_arguments()
+            .find(|a| a.get_id() == "token")
+            .expect("token arg exists");
+        assert_eq!(token.get_env(), Some("HOPLET_SETUP_TOKEN".as_ref()));
+        assert!(token.is_hide_env_values_set());
+        let password = setup
+            .get_arguments()
+            .find(|a| a.get_id() == "password")
+            .expect("password arg exists");
+        assert_eq!(password.get_env(), Some("HOPLET_SETUP_PASSWORD".as_ref()));
+        assert!(password.is_hide_env_values_set());
+    }
 }

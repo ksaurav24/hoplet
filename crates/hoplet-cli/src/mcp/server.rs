@@ -102,7 +102,63 @@ pub async fn serve(source: ClientSource) -> CliResult<()> {
                     handle.abort();
                 }
             }
+            Step::Read { id, era, resource } => {
+                let tx = tx.clone();
+                let api = source.resolve(None);
+                let key = id_key(&id);
+                let active_task = Arc::clone(&active);
+                let mut guard = active.lock().expect("lock");
+                let key_inner = key.clone();
+                let join = tokio::spawn(async move {
+                    let result = match api {
+                        Ok(api) => {
+                            hoplet_mcp::resources::response(&api, Profile::Local, id, era, resource)
+                                .await
+                        }
+                        Err(_) => error(id, -32603, "Resource unavailable"),
+                    };
+                    if active_task
+                        .lock()
+                        .expect("lock")
+                        .remove(&key_inner)
+                        .is_some()
+                    {
+                        let _ = tx.send(result).await;
+                    }
+                });
+                guard.insert(key, join.abort_handle());
+            }
+            Step::Task {
+                id,
+                era,
+                request,
+                progress_token,
+            } => {
+                let tx = tx.clone();
+                let api = source.resolve(request.node.as_deref());
+                let key = id_key(&id);
+                let active_task = Arc::clone(&active);
+                let mut guard = active.lock().expect("lock");
+                let key_inner = key.clone();
+                let join = tokio::spawn(async move {
+                    let progress = progress_token.map(|t| ProgressSink::new(t, tx.clone()));
+                    let response = match api {
+                        Ok(api) => hoplet_mcp::tasks::query(&api, id, era, request, progress).await,
+                        Err(_) => hoplet_mcp::tasks::unavailable(id),
+                    };
+                    if active_task
+                        .lock()
+                        .expect("lock")
+                        .remove(&key_inner)
+                        .is_some()
+                    {
+                        let _ = tx.send(response).await;
+                    }
+                });
+                guard.insert(key, join.abort_handle());
+            }
             Step::Call {
+                task,
                 id,
                 era,
                 tool,
@@ -123,6 +179,53 @@ pub async fn serve(source: ClientSource) -> CliResult<()> {
                     let node_override = args.get("node").and_then(Value::as_str);
                     let (payload, is_error) = match source_task.resolve(node_override) {
                         Ok(api) => {
+                            if let Some(body) = task {
+                                let worker = api.clone();
+                                let ledger = hoplet_mcp::tasks::LocalLedger {
+                                    api: api.clone(),
+                                    writer: tx_task.clone(),
+                                };
+                                let response = hoplet_mcp::tasks::start(
+                                    api,
+                                    id,
+                                    era,
+                                    body,
+                                    progress,
+                                    ledger,
+                                    move |tx| async move {
+                                        let ws = LocalWorkspace;
+                                        let ctx = ToolContext {
+                                            api: &worker,
+                                            server_url: worker.base(),
+                                            wait_limit: hoplet_mcp::tasks::WAIT,
+                                            workspace: Some(&ws),
+                                        };
+                                        match run_local(&ctx, tool.name, &args, None).await {
+                                            Some(r) => r,
+                                            None => {
+                                                hoplet_mcp::tools::run_tracked(
+                                                    &ctx,
+                                                    tool.name,
+                                                    &args,
+                                                    None,
+                                                    Some(tx),
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    },
+                                )
+                                .await;
+                                if active_task
+                                    .lock()
+                                    .expect("lock")
+                                    .remove(&key_inner)
+                                    .is_some()
+                                {
+                                    let _ = tx_task.send(response).await;
+                                }
+                                return;
+                            }
                             let ws = LocalWorkspace;
                             let ctx = ToolContext {
                                 api: &api,

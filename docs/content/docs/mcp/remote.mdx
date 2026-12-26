@@ -89,7 +89,7 @@ claude mcp add --transport http hoplet https://hoplet.example.com/mcp \
 
 - Tools that read or write files on your computer aren't available: `deploy_local`, `export_server_snapshot`, `inspect_server_snapshot`, and `restore_server_snapshot`.
 - Config tools need `project` because there is no local `hoplet.toml`: `hoplet_read_config`, `hoplet_check_drift`, and `hoplet_apply_config` require it, and `hoplet_plan_config` requires it unless `[project].name` is set in `toml`.
-- Waits stop after 45 seconds and return `status: "in progress"` with the deployment id so you can check it again.
+- Synchronous deployment waits stop after 45 seconds and return `status: "in progress"` with the deployment id so you can check it again.
 
 ## Troubleshooting
 
@@ -101,3 +101,19 @@ claude mcp add --transport http hoplet https://hoplet.example.com/mcp \
 | "read only" errors or missing tools | The app's access level is too low for that tool | Raise it in **Settings → Connections** or with `hoplet mcp remote access <id\|name> <viewer\|developer\|admin>` |
 | A plan waits for approval | The MCP agent config policy requires a person to approve plans | Approve it in the dashboard, Hoplet Desktop, or with `hoplet plans approve <id>` |
 | Headless server has no approval page | Headless mode turns off the browser dashboard | Create an API token and connect with an `Authorization: Bearer` header |
+
+## Wait for a background operation
+
+For a deployment, send a task request and keep the returned task ID.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy_app","arguments":{"app":"web"},"task":{}}}
+```
+
+Call `tasks/get` with `{"taskId":"…"}` to check status. If the state is `input_required`, ask a person to review the plan in Hoplet. To wait for completion, call `tasks/result` with the same ID. Include `_meta.progressToken` in the request parameters and accept `text/event-stream` for progress updates. A remote result wait returns after 45 seconds at most. If the error data says `retryable: true`, reuse the task ID. A pending approval returns control immediately with the plan ID. Snapshot file operations require local stdio.
+
+The example above uses the 2025-11-25 protocol. With 2026-07-28, declare `io.modelcontextprotocol/tasks` in the extensions of `io.modelcontextprotocol/clientCapabilities` in each request’s `_meta`. Hoplet can then return a flat `resultType: "task"` response for long operations. Poll `tasks/get` using its `taskId` and `pollIntervalMs`. A terminal response includes the tool result or error. Tool failures return `completed` with `isError: true`. The 2026 extension uses `tasks/get` for results and has no `tasks/list` or `tasks/result`. Set the `Mcp-Name` request header to the task ID for task methods, the URI for resource reads, and the name for prompts and tools.
+
+A plan awaiting human approval stays `working` in the 2026 extension with instructions in `statusMessage`. Approval stays in Hoplet even if the client sends `tasks/update`. In the legacy protocol this state is `input_required`. Approval without application completes the wait with `applied: false`. Reapply the approved plan with `hoplet_apply_config`.
+
+Keep the same credential when reconnecting. Task records survive a restart. Hoplet reconciles interrupted deployment monitors with their deployment records. Other workers that stop reporting for five minutes are marked failed. Task retention defaults to 24 hours, with up to 1,024 records per credential. Inspect the deployment or restore before retrying because it may still be running.

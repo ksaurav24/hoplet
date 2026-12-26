@@ -1252,7 +1252,7 @@ async fn mcp_starts_unauthenticated_and_runs_concurrent_with_cancel_and_progress
     assert_eq!(replies.len(), 3);
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "hoplet");
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 52);
+    assert_eq!(tools.len(), 53);
     for name in ["wake_app", "list_catalog"] {
         assert!(tools.iter().any(|tool| tool["name"] == name));
     }

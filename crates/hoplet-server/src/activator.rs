@@ -814,6 +814,7 @@ mod tests {
         }
         async fn health(&self, _: &str) -> anyhow::Result<Option<Health>> {
             Ok(Some(Health {
+                previous_uptime_secs: None,
                 state: if self.starts.load(Ordering::SeqCst) > 0 {
                     ContainerState::Running
                 } else {

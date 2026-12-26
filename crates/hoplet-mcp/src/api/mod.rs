@@ -14,7 +14,7 @@ use hoplet_api::{
     CreateApiTokenRequest, CreateAppRequest, CreateDatabaseRequest, CreatePairingRequest,
     CreateProjectRequest, CreatedAlertChannel, CreatedApiToken, DashboardAccessRequest,
     DashboardDomainRequest, Database, DatabaseCredentials, DatabaseEngineInfo, Deployment,
-    DiscoveredContainer, Domain, EnvVar, GithubBranch, GithubRepo, GithubStatus,
+    DiscoveredContainer, Domain, EnvVar, GithubBranch, GithubRepo, GithubStatus, IncidentBundle,
     LocalImageDeployRequest, LocalSourceDeployRequest, McpConnection, Me, Member,
     MemberWithPassword, MetricRange, MetricSeries, NetworkInfo, OffsiteCopy, PairingCode, Project,
     RemoteMcpStatus, RevealedEnvVar, Role, ServerMeta, SetEnvVarRequest, SnapshotExportRequest,
@@ -347,6 +347,10 @@ impl Client {
 
     pub async fn get_app(&self, app_id: &str) -> CliResult<App> {
         Ok(self.inner.get_app(app_id).await?)
+    }
+
+    pub async fn app_incident_bundle(&self, app_id: &str) -> CliResult<IncidentBundle> {
+        Ok(self.inner.app_incident_bundle(app_id).await?)
     }
 
     pub async fn update_app(&self, app_id: &str, req: &UpdateAppRequest) -> CliResult<App> {

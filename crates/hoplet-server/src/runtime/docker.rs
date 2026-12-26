@@ -990,6 +990,7 @@ impl Runtime for DockerRuntime {
         let restart_count = c.restart_count.unwrap_or(0);
         let Some(state) = c.state else {
             return Ok(Some(Health {
+                previous_uptime_secs: None,
                 state: ContainerState::Other("unknown".into()),
                 restart_count,
                 oom_killed: false,
@@ -1010,6 +1011,16 @@ impl Runtime for DockerRuntime {
             None => ContainerState::Other("unknown".into()),
         };
         Ok(Some(Health {
+            previous_uptime_secs: state
+                .started_at
+                .as_deref()
+                .zip(state.finished_at.as_deref())
+                .and_then(|(start, end)| {
+                    let start = hoplet_api::parse_timestamp(start).ok()?;
+                    let end = hoplet_api::parse_timestamp(end).ok()?;
+                    (start.year() > 1970 && end >= start)
+                        .then(|| (end - start).whole_seconds() as u64)
+                }),
             state: current,
             restart_count,
             oom_killed: state.oom_killed.unwrap_or(false),
@@ -1063,6 +1074,9 @@ impl Runtime for DockerRuntime {
             .tail(&req.tail.to_string());
         if let Some(since) = req.since {
             builder = builder.since(i32::try_from(since).unwrap_or(i32::MAX));
+        }
+        if let Some(until) = req.until {
+            builder = builder.until(i32::try_from(until).unwrap_or(i32::MAX));
         }
         let opts = builder.build();
         let want_ts = req.timestamps;

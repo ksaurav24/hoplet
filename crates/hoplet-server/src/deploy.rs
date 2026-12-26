@@ -2817,6 +2817,7 @@ mod tests {
                 let s = self.0.lock().unwrap();
                 if id == "cid-prev" {
                     Ok(Some(crate::runtime::Health {
+                        previous_uptime_secs: None,
                         state: if s.prev_running {
                             ContainerState::Running
                         } else {

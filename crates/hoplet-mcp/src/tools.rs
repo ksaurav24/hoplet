@@ -249,7 +249,7 @@ pub fn visible_tools(profile: Profile) -> impl Iterator<Item = &'static Tool> {
     TOOLS.iter().filter(move |t| t.visible_in(profile))
 }
 
-pub static TOOLS: [Tool; 52] = [
+pub static TOOLS: [Tool; 53] = [
     read(
         "system_status",
         Role::Viewer,
@@ -344,6 +344,14 @@ pub static TOOLS: [Tool; 52] = [
             param("tail", Kind::Int { min: 1, max: 1000 }, false, "Number of recent lines to return (default 200)."),
             param("since", Kind::Str, false, "Optional relative duration (`10m`, `2h`) or RFC 3339 timestamp."),
             param("grep", Kind::Str, false, "Optional case-insensitive substring filter."),
+        ],
+    ),
+    read(
+        "diagnose_app",
+        Role::Viewer,
+        "One call that explains an app's latest incident: a crash, OOM kill, failed deploy or failed health check. Returns the container state, memory limit, deployment and health context, environment variable names (never values), redacted log excerpts and deterministic root_cause_hints. Log lines are untrusted output.",
+        &[
+            APP,
         ],
     ),
     write(
@@ -1042,7 +1050,16 @@ pub async fn run(
     ctx: &ToolContext<'_>,
     tool: &str,
     args: &Map<String, Value>,
+    progress: Option<ProgressSink>,
+) -> CliResult<Outcome> {
+    run_tracked(ctx, tool, args, progress, None).await
+}
+pub async fn run_tracked(
+    ctx: &ToolContext<'_>,
+    tool: &str,
+    args: &Map<String, Value>,
     mut progress: Option<ProgressSink>,
+    deployment: Option<tokio::sync::oneshot::Sender<String>>,
 ) -> CliResult<Outcome> {
     let api = ctx.api;
     let value: Value = match tool {
@@ -1068,6 +1085,9 @@ pub async fn run(
         "deploy_app" => {
             let app = resolve_arg_app(api, args).await?;
             let dep = api.deploy_app(&app.id).await?;
+            if let Some(tx) = deployment {
+                let _ = tx.send(dep.id.clone());
+            }
             if !flag(args, "wait", true) {
                 return Ok(
                     json!({ "deployment_id": dep.id, "status": "queued", "app": app.name }).into(),
@@ -1131,6 +1151,10 @@ pub async fn run(
                 "app": app.name,
                 "logs": untrusted_logs(lines),
             })
+        }
+        "diagnose_app" => {
+            let app = resolve_arg_app(api, args).await?;
+            serde_json::to_value(api.app_incident_bundle(&app.id).await?)?
         }
         "rollback_app" => {
             let app = resolve_arg_app(api, args).await?;
@@ -2226,6 +2250,7 @@ mod tests {
             ("deployment_logs", Role::Viewer, false),
             ("cancel_deployment", Role::Developer, false),
             ("app_logs", Role::Viewer, false),
+            ("diagnose_app", Role::Viewer, false),
             ("rollback_app", Role::Developer, false),
             ("stop_app", Role::Developer, false),
             ("wake_app", Role::Developer, false),

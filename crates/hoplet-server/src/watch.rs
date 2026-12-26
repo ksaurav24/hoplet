@@ -79,6 +79,23 @@ pub fn judge(
     }
 }
 
+async fn save_crash(
+    tx: &mut sqlx::SqliteConnection,
+    id: &str,
+    health: Option<&Health>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO app_crashes (app_id,at,reason,restarts,oom_killed,exit_code)
+        SELECT id,last_crash_at,last_crash_reason,restart_count,?,? FROM apps WHERE id=?",
+    )
+    .bind(health.map(|h| h.oom_killed))
+    .bind(health.and_then(|h| h.exit_code))
+    .bind(id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 async fn check(state: &AppState, down: &mut HashSet<String>) -> Result<()> {
     let rows = sqlx::query(
         "SELECT a.id, a.org_id, a.name, a.memory_mb, a.restart_count,
@@ -162,7 +179,8 @@ async fn check(state: &AppState, down: &mut HashSet<String>) -> Result<()> {
                 hoplet_telemetry::count("crash", if oom { "oom" } else { "exit" });
                 // Guarded on the status and count read above, so a deploy
                 // that swapped the container meanwhile is not overwritten.
-                sqlx::query(
+                let mut tx = state.db.begin().await?;
+                let updated = sqlx::query(
                     "UPDATE apps SET restart_count = ?, last_crash_at = ?, last_crash_reason = ?
                       WHERE id = ? AND status = 'running' AND sleeping = 0 AND restart_count = ?",
                 )
@@ -171,8 +189,12 @@ async fn check(state: &AppState, down: &mut HashSet<String>) -> Result<()> {
                 .bind(&reason)
                 .bind(&id)
                 .bind(seen)
-                .execute(&state.db)
+                .execute(&mut *tx)
                 .await?;
+                if updated.rows_affected() == 1 {
+                    save_crash(&mut tx, &id, health.as_ref()).await?;
+                }
+                tx.commit().await?;
                 crate::alerts::notify(
                     state,
                     &r.get::<String, _>("org_id"),
@@ -188,7 +210,8 @@ async fn check(state: &AppState, down: &mut HashSet<String>) -> Result<()> {
                 tracing::warn!("app {name} is down: {reason}");
                 hoplet_telemetry::count("crash", "gave_up");
                 let ts = now();
-                sqlx::query(
+                let mut tx = state.db.begin().await?;
+                let updated = sqlx::query(
                     "UPDATE apps SET status = 'failed', last_crash_at = ?, last_crash_reason = ?,
                             updated_at = ?
                       WHERE id = ? AND status = 'running' AND sleeping = 0 AND restart_count = ?",
@@ -198,8 +221,12 @@ async fn check(state: &AppState, down: &mut HashSet<String>) -> Result<()> {
                 .bind(&ts)
                 .bind(&id)
                 .bind(seen)
-                .execute(&state.db)
+                .execute(&mut *tx)
                 .await?;
+                if updated.rows_affected() == 1 {
+                    save_crash(&mut tx, &id, health.as_ref()).await?;
+                }
+                tx.commit().await?;
                 crate::alerts::notify(
                     state,
                     &r.get::<String, _>("org_id"),
@@ -260,6 +287,7 @@ mod tests {
 
     fn h(state: ContainerState, restarts: i64, oom: bool, code: Option<i64>) -> Health {
         Health {
+            previous_uptime_secs: None,
             state,
             restart_count: restarts,
             oom_killed: oom,
@@ -357,6 +385,7 @@ mod tests {
                     _ => None,
                 };
                 Ok(Some(Health {
+                    previous_uptime_secs: None,
                     state: ContainerState::Running,
                     restart_count: 0,
                     oom_killed: false,
@@ -566,6 +595,7 @@ mod tests {
             }
             async fn health(&self, _: &str) -> anyhow::Result<Option<Health>> {
                 Ok(Some(Health {
+                    previous_uptime_secs: None,
                     state: ContainerState::Exited(Some(0)),
                     restart_count: 0,
                     oom_killed: false,

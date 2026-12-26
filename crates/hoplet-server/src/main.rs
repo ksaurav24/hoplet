@@ -16,6 +16,8 @@ mod deploy;
 mod error;
 mod events;
 mod github;
+mod incident;
+mod mcp_tasks;
 mod metrics;
 mod oauth;
 mod offsite;

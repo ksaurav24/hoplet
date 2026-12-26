@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- One Hoplet agent skill with four on-demand guides for setup, deployment, backups and troubleshooting. The documentation build publishes the pack and links it from `llms.txt` and `llms-full.txt`.
+- Copyable install and update commands for Claude Code, Cursor, Codex and Gemini CLI.
+- Persistent MCP tasks with progress updates, approval tracking and cancellation of safe waits.
+- Seven MCP resources and five operational prompts, with reference tables generated from Rust.
+- The `diagnose_app` tool and incident endpoint combine runtime state, deployment details, environment names, redacted log excerpts and root-cause hints.
+
 ## [0.0.1-pre.1] - 2026-12-25
 
 First pre-release, for testing before 0.0.1.

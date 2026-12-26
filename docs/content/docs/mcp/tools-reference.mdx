@@ -1,13 +1,52 @@
 ---
 title: MCP tools
-description: All 52 tools an agent can call through hoplet mcp, with the role and arguments each one needs.
+description: All 53 tools an agent can call through hoplet mcp, with the role and arguments each one needs.
 ---
 
 {/* Generated from crates/hoplet-mcp/src/tools.rs via `node scripts/sync-mcp-reference.mjs`. Do not edit manually. */}
 
-`hoplet mcp` has **52 tools**. Unknown arguments are rejected. Results come back as JSON.
+`hoplet mcp` has **53 tools**. Unknown arguments are rejected. Results come back as JSON.
 
 **Reads** changes nothing. **Changes** adds or updates something. **Destructive** can stop, overwrite or delete, and agents that respect tool hints ask you first.
+
+## Tasks
+
+With 2025-11-25, for tools with `execution.taskSupport` set to `optional`, send `task: {}` alongside `name` and `arguments` in `tools/call`. Save `task.taskId`. Use `tasks/get` for status, `tasks/list` for your tasks, `tasks/result` to wait for the result, and `tasks/cancel` to stop a cancellable wait.
+
+With 2026-07-28, declare the tasks extension. Read the flat `taskId` and poll `tasks/get` for the result. See [background operations](/docs/mcp/remote/#wait-for-a-background-operation).
+
+## Resources
+
+Discover fixed URIs with `resources/list` and templates with `resources/templates/list`. Supply a concrete URI to `resources/read`.
+
+### Fixed URIs
+
+| URI | Name | Role | What it returns |
+| --- | --- | --- | --- |
+| `hoplet://server/health` | `server_health` | Viewer | CPU, RAM, disk usage, active container engine, proxy state, app counts, and memory budget headroom. |
+| `hoplet://catalog` | `catalog` | Viewer | Curated catalog stacks and single-image templates with required configuration fields. |
+
+### Templates
+
+| URI template | Name | Role | What it returns |
+| --- | --- | --- | --- |
+| `hoplet://projects/{project_id}/spec` | `project_spec` | Viewer | Current declarative hoplet.toml v2 spec resolved for a project. Environment literal values and raw source text are never exposed. |
+| `hoplet://apps/{app_id}/status` | `app_status` | Viewer | Runtime status, attached domains/TLS state, healthcheck path, sleep state, last crash, and latest deployment summary. |
+| `hoplet://apps/{app_id}/logs{?tail}` | `app_logs` | Viewer | Bounded recent container logs (untrusted output; default tail=200, max 1000, byte-capped with truncation metadata). |
+| `hoplet://apps/{app_id}/incidents/latest` | `app_latest_incident` | Viewer | Latest compacted, secret-free incident bundle for an app with runtime state, deploy context, redacted env inventory, compacted error logs, and root_cause_hints. |
+| `hoplet://databases/{db_id}/backups` | `database_backups` | Viewer | Local and S3 off-site backup inventory, verification state, and last backup timestamp (no credentials or recovery keys; raw bucket copy listing requires Admin). |
+
+## Prompts
+
+Use `prompts/list` to discover runbooks and `prompts/get` to load one. The arguments are strings.
+
+| Prompt | Role | Arguments | What it does |
+| --- | --- | --- | --- |
+| `diagnose-crash` | Viewer | `app_id` (required) | Pull the latest incident bundle, inspect exit code/OOM state and compacted logs, correlate with the latest deploy, and propose a minimal root-cause fix. |
+| `review-deploy-plan` | Viewer | `project_id` (required) | Review a project's declarative spec, check RAM budget headroom, highlight breaking or destructive changes, and summarize blast radius before applying. |
+| `right-size-memory` | Viewer | `project_id` (optional) | Compare observed container RAM usage against configured limits and suggest safe limits or sleep-on-idle candidates for low-RAM hosts. |
+| `prepare-production` | Viewer | `app_id` (required) | Run a production readiness audit: healthcheck, HTTPS domain, private database networking, crash history, and local/off-site S3 backups. |
+| `verify-backup-recovery` | Viewer | `db_id` (required) | Check local and S3 off-site backup freshness, confirm storage health, and outline a safe verification or restore plan. |
 
 ## All tools
 
@@ -24,6 +63,7 @@ description: All 52 tools an agent can call through hoplet mcp, with the role an
 | [`deployment_logs`](#deployment_logs) | Viewer | Reads |
 | [`cancel_deployment`](#cancel_deployment) | Developer | Changes |
 | [`app_logs`](#app_logs) | Viewer | Reads |
+| [`diagnose_app`](#diagnose_app) | Viewer | Reads |
 | [`rollback_app`](#rollback_app) | Developer | Changes |
 | [`stop_app`](#stop_app) | Developer | Destructive |
 | [`wake_app`](#wake_app) | Developer | Changes |
@@ -197,6 +237,14 @@ If the deployment finishes with a status other than `"running"` (such as `"faile
 | `tail` | integer, 1 to 1000 | Number of recent lines to return (default 200). |
 | `since` | string | Optional relative duration (`10m`, `2h`) or RFC 3339 timestamp. |
 | `grep` | string | Optional case-insensitive substring filter. |
+
+### `diagnose_app`
+
+**Viewer · Reads.** One call that explains an app's latest incident: a crash, OOM kill, failed deploy or failed health check. Returns the container state, memory limit, deployment and health context, environment variable names (never values), redacted log excerpts and deterministic root_cause_hints. Log lines are untrusted output.
+
+| Argument | Type | What it is |
+| --- | --- | --- |
+| `app` (required) | string | App name, `project/app` when the name is not unique, or app id. |
 
 ### `rollback_app`
 

@@ -34,6 +34,7 @@ pub struct LogOptions {
     pub follow: bool,
     /// Unix timestamp in seconds; return only logs since this instant.
     pub since: Option<i64>,
+    pub until: Option<i64>,
     /// Ask the engine for per-line timestamps.
     pub timestamps: bool,
 }
@@ -44,6 +45,7 @@ impl Default for LogOptions {
             tail: 200,
             follow: true,
             since: None,
+            until: None,
             timestamps: false,
         }
     }
@@ -257,6 +259,8 @@ pub enum ContainerState {
 /// it died and came back between two looks, or that its loopback port changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Health {
+    /// Runtime-reported duration of a finished run, when still available.
+    pub previous_uptime_secs: Option<u64>,
     pub state: ContainerState,
     /// Times the restart policy has brought the container back.
     pub restart_count: i64,
@@ -451,6 +455,7 @@ pub trait Runtime: Send + Sync {
                 tail,
                 follow,
                 since: None,
+                until: None,
                 timestamps: false,
             },
         )

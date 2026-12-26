@@ -42,6 +42,41 @@ export function normalizeMcpUrl(input: string): string | null {
 }
 
 /** Links that open a client with Hoplet filled in. The person still confirms there. */
+export const SKILL_REPO_URL = 'https://github.com/hoplet-org/hoplet.git'
+export const SKILL_SUBPATH = 'skills/hoplet'
+export const SKILL_GITHUB_URL = 'https://github.com/hoplet-org/hoplet/tree/main/skills/hoplet'
+
+export type SkillInstallClientId = 'claude-code' | 'cursor' | 'codex' | 'gemini-cli'
+
+export interface SkillInstallCommand {
+  id: SkillInstallClientId
+  label: string
+  targetDir: string
+  command: string
+}
+
+const SKILL_CLIENTS: readonly { id: SkillInstallClientId; label: string; targetDir: string }[] = [
+  { id: 'claude-code', label: 'Claude Code', targetDir: '~/.claude/skills/hoplet' },
+  { id: 'cursor', label: 'Cursor', targetDir: '~/.cursor/skills/hoplet' },
+  { id: 'codex', label: 'Codex', targetDir: '~/.agents/skills/hoplet' },
+  { id: 'gemini-cli', label: 'Gemini CLI', targetDir: '~/.gemini/skills/hoplet' },
+]
+
+/** Copyable shell commands that install the `skills/hoplet` hub-and-spoke pack for each agent harness. */
+export function skillInstallCommands(): SkillInstallCommand[] {
+  return SKILL_CLIENTS.map((client) => ({
+    ...client,
+    // The subshell owns the temp clone: its EXIT trap removes it on success and on failure.
+    // `cp -R dir/.` refreshes the pack's files in place and never deletes files the user added.
+    command:
+      `(tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT` +
+      ` && git clone --depth 1 --filter=blob:none --sparse ${SKILL_REPO_URL} "$tmp"` +
+      ` && git -C "$tmp" sparse-checkout set ${SKILL_SUBPATH}` +
+      ` && mkdir -p ${client.targetDir}` +
+      ` && cp -R "$tmp"/${SKILL_SUBPATH}/. ${client.targetDir}/)`,
+  }))
+}
+
 export function mcpInstallLinks(target: McpTarget): McpInstallLink[] {
   const transport =
     target.kind === 'remote'
