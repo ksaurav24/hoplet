@@ -50,6 +50,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.miniz_oxide]
 opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
 [profile.release.package.serde_json]
 opt-level = 3
 [profile.release.package.libsqlite3-sys]

@@ -864,6 +864,19 @@ async fn run_streaming_cmd(
     Ok(())
 }
 
+/// Gives a large, standalone zstd stream up to two worker threads, leaving one
+/// core free. Do not use it for layer uploads, which already run in parallel.
+fn enable_zstd_workers<W: Write>(
+    encoder: &mut zstd::stream::write::Encoder<'_, W>,
+    raw_size: u64,
+) -> std::io::Result<()> {
+    if raw_size > 4 * 1024 * 1024 {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        encoder.multithread(cores.saturating_sub(1).min(2) as u32)?;
+    }
+    Ok(())
+}
+
 /// Direct Binary Mode: validate ELF & server arch, hash, dedup, stream zstd from temp file,
 /// wrap in scratch/distroless.
 async fn run_binary_mode(
@@ -933,6 +946,8 @@ async fn run_binary_mode(
                 let level = if scanned.size > 4 * 1024 * 1024 { 1 } else { 3 };
                 let mut enc = zstd::stream::write::Encoder::new(dst, level)
                     .context("initializing zstd encoder for binary")?;
+                enable_zstd_workers(&mut enc, scanned.size)
+                    .context("starting zstd workers for binary")?;
                 std::io::copy(&mut reader, &mut enc).context("compressing binary with zstd")?;
                 enc.finish().context("finishing zstd binary stream")?;
                 let len = std::fs::metadata(tmp.path())?.len();
@@ -1515,12 +1530,20 @@ async fn run_remote_source_mode(
                     .map(|sf| (sha.clone(), sf.abs_path.clone()))
             })
             .collect();
+        let raw_size: u64 = check
+            .missing
+            .iter()
+            .filter_map(|sha| by_hash.get(sha))
+            .map(|sf| sf.size)
+            .sum();
         let (tmp_delta, comp_len) = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(tempfile::NamedTempFile, u64)> {
                 let tmp = tempfile::NamedTempFile::new().context("creating temp delta archive")?;
                 let dst = tmp.reopen()?;
                 let mut enc = zstd::stream::write::Encoder::new(dst, 3)
                     .context("initializing zstd encoder for delta tarball")?;
+                enable_zstd_workers(&mut enc, raw_size)
+                    .context("starting zstd workers for delta tarball")?;
                 {
                     let mut builder = tar::Builder::new(&mut enc);
                     for (sha, abs_path) in &missing_files {
