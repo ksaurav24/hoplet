@@ -1011,7 +1011,16 @@ pub async fn export_snapshot(
 
     tokio::task::spawn_blocking(move || -> Result<()> {
         let out_file = fs::File::create(&tar_zst_clone)?;
-        let encoder = zstd::Encoder::new(out_file, 3)?;
+        let mut encoder = zstd::Encoder::new(out_file, 3)?;
+        let mut raw_size: u64 = media_blobs.iter().map(|(_, d)| d.len() as u64).sum();
+        for (_, disk_path) in &dump_files {
+            raw_size += fs::metadata(disk_path)?.len();
+        }
+        // Large exports get up to two zstd workers, leaving one core free.
+        if raw_size > 4 * 1024 * 1024 {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            encoder.multithread(cores.saturating_sub(1).min(2) as u32)?;
+        }
         let mut tar = tar::Builder::new(encoder);
 
         let mut hdr = tar::Header::new_gnu();
